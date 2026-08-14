@@ -40,6 +40,23 @@ def predict(req: DefectPredictReq):
             return fail("请传入 pattern（生成演示图）或 wafer（真实晶圆图）")
 
         result = _agent.run(img)
-        return success(result, confidence=result["confidence"])
+        data = result.model_dump()
+        data.update(result.result if isinstance(result.result, dict) else {})
+        return success(
+            data,
+            confidence=result.model_confidence,
+            decision_metrics={
+                "model_confidence": result.model_confidence,
+                "data_completeness": result.data_completeness,
+                "risk_level": result.risk_level,
+                "auto_execution_eligible": result.auto_execution_eligible,
+            },
+        )
     except Exception as e:  # 兜底，别让服务挂掉
         return fail(f"识别失败：{e}")
+
+
+@router.post("/diagnose")
+def diagnose(req: DefectPredictReq):
+    """新版命名；与 /defect/predict 保持相同输入兼容。"""
+    return predict(req)

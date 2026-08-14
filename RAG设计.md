@@ -11,9 +11,11 @@
 
 **RAG（Retrieval-Augmented Generation，检索增强生成）** = 先去资料库里**检索**相关片段，再把片段喂给大模型**生成**答案。本质是给 AI 配一个"可查的笔记本"，避免它凭空瞎编（幻觉，hallucination）。
 
-在良率平台里，RAG 主要服务 **production_qa（产线问答 Agent）** 和 **root_cause（根因分析 Agent）**：工程师问专业问题，AI 先查工艺规范/历史失效报告，再答，且每条答案附**数据来源**与**置信度**。
+在良率平台里，RAG 主要服务 **qa（交互与编排层门面，非独立 Agent）** 与 **yield（良率分析与根因定位 Agent）的"候选根因假设"能力**：工程师通过 qa 门面问专业问题，AI 先查工艺规范/历史失效报告，再答；yield Agent 借助 GraphRAG 在 Neo4j 因果图谱中检索 CAUSES 路径作为根因证据。每条答案附**数据来源**与**四项决策指标**（重点是模型置信度 model_confidence）。
 
-> **GraphRAG（图检索增强）**：在普通 RAG 基础上，额外从 Neo4j 因果图谱里检索"关系路径"作为证据，本项目根因分析即用此增强。
+> **重要澄清**：`qa` 不是 Agent，而是交互与编排层的**门面（facade）**，只负责路由与查询，自身不持有业务逻辑；`root_cause`（根因分析）也不再是独立 Agent，而是 **yield Agent** 的"候选根因假设（candidate_root_causes）"能力。平台真实的五大业务 Agent 为：diagnosis（检测测试与质量处置）、monitor（制程与设备健康监控）、yield（良率分析与根因定位）、improve（工艺改善与受控变更）、trace（生产流转与追溯）。
+
+> **GraphRAG（图检索增强）**：在普通 RAG 基础上，额外从 Neo4j 因果图谱里检索"关系路径"作为证据，本项目 yield Agent 的候选根因假设即用此增强。
 
 ---
 
@@ -90,7 +92,7 @@ Prompt 模板（`rag/prompts.py`）：
 ```
 你是一名资深芯片工艺工程师助手。
 仅根据下方【参考资料】回答，不得编造。
-若资料不足，明确说"依据不足"，并给出置信度<0.6。
+若资料不足，明确说"依据不足"，并给出模型置信度 model_confidence < 0.6。
 
 【参考资料】
 {retrieved_chunks}
@@ -100,10 +102,10 @@ Prompt 模板（`rag/prompts.py`）：
 请输出：
 1. 结论
 2. 依据（标注来源 doc_id/page）
-3. 置信度(0~1)及理由
+3. 模型置信度 model_confidence (0~1) 及理由
 ```
 
-- **置信度来源**：检索片段与问题的相关性得分 × 片段数量 × 是否含图谱证据。
+- **模型置信度(model_confidence)来源**：检索片段与问题的相关性得分 × 片段数量 × 是否含图谱证据。
 - **幻觉防控**：Prompt 强制"仅依据资料"，且答案须回标 `doc_id`，便于审计。
 
 ---
@@ -126,7 +128,7 @@ Prompt 模板（`rag/prompts.py`）：
 ```
 给定缺陷模式 → 图谱返回 CAUSES 路径(设备/材料/工序) → 作为强证据注入 Prompt
 ```
-图谱证据置信度通常高于纯文本（因是结构化因果关系），在 `confidence_scorer` 中权重更高。
+图谱证据置信度通常高于纯文本（因是结构化因果关系），在 `decision_scorer`（四项决策指标打分器）中对 model_confidence（模型置信度）的权重更高。
 
 ---
 
@@ -134,11 +136,13 @@ Prompt 模板（`rag/prompts.py`）：
 
 | Agent | 是否用 RAG | 用途 |
 |-------|:---:|------|
-| defect_detection | ❌ | 走 CNN，不检索 |
-| yield_prediction | ❌ | 走回归模型 |
-| anomaly_monitoring | ⚠️ 间接 | 报警规则可查历史异常文档 |
-| root_cause | ✅ GraphRAG | 图谱+文档联合检索 |
-| production_qa | ✅ RAG | 文档检索答专业问题 |
+| diagnosis（检测测试与质量处置） | ❌ | 缺陷检测走 CNN 不检索；质量处置可间接查规范文档 |
+| monitor（制程与设备健康监控） | ⚠️ 间接 | 报警规则可查历史异常文档 |
+| yield（良率分析与根因定位） | ✅ GraphRAG | 候选根因假设：图谱+文档联合检索 |
+| improve（工艺改善与受控变更） | ✅ RAG | 查工艺规范/历史失效报告支撑变更方案 |
+| trace（生产流转与追溯） | ⚠️ 间接 | 查批次流转记录/放行文档 |
+
+> **注**：`qa` 是交互与编排层**门面（非 Agent）**，通过 RAG 文档检索回答工程师专业问题并路由到上述业务 Agent；上表为五大业务 Agent 的 RAG 应用位置。
 
 ---
 

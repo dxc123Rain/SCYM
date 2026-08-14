@@ -10,7 +10,7 @@ import streamlit as st
 import numpy as np
 
 from src.data_ingestion.wafer_loader import DEFECT_CLASSES, generate_synthetic_wafer
-from src.agents.defect_detection.agent import DefectDetectionAgent
+from src.agents.diagnosis import DiagnosisAgent
 from src.frontend.components.wafer_viz import plot_wafer
 
 st.set_page_config(page_title="芯片良率 · 缺陷识别", layout="wide")
@@ -21,7 +21,7 @@ st.markdown(
     "还会给出**置信度**（有多确定）和**人话解释**。"
 )
 
-agent = DefectDetectionAgent()
+agent = DiagnosisAgent()
 pattern = st.selectbox("选择缺陷类型（演示用合成晶圆图）", DEFECT_CLASSES)
 
 if st.button("生成并识别", type="primary"):
@@ -34,7 +34,9 @@ if st.button("生成并识别", type="primary"):
         st.pyplot(plot_wafer(img))
     with col2:
         st.success(f"识别结果：**{res['pattern']}**")
-        st.metric("置信度（Confidence）", f"{res['confidence']:.1%}")
+        st.metric("模型置信度（model_confidence）", f"{res.model_confidence:.1%}")
+        st.metric("数据完整度（data_completeness）", f"{res.data_completeness:.1%}")
+        st.write(f"风险等级：{res.risk_level}；可自动执行：{res.auto_execution_eligible}")
         st.write(res["explanation"])
 
         st.markdown("**各类概率**")

@@ -26,7 +26,12 @@
   "code": 0,
   "msg": "success",
   "data": { },
-  "confidence": 0.92
+  "decision_metrics": {
+    "model_confidence": 0.87,
+    "data_completeness": 0.95,
+    "risk_level": "medium",
+    "auto_execution_eligible": false
+  }
 }
 ```
 
@@ -35,7 +40,7 @@
 | `code` | int | 业务码：`0`=成功，非 0=失败（见 §三） |
 | `msg` | string | 提示信息 |
 | `data` | object | 业务数据，结构因接口而异 |
-| `confidence` | float/null | 置信度（0~1），非 AI 类接口为 null |
+| `decision_metrics` | object/null | 四项决策指标（`model_confidence`/`data_completeness`/`risk_level`/`auto_execution_eligible`）；非 AI 类接口为 null；`auto_execution_eligible=false` 时前端须暂停自动动作转人工 |
 
 ---
 
@@ -48,6 +53,8 @@
 | 40002 | 400 | 模型未就绪（ModelNotReadyError） |
 | 40003 | 400 | NL2SQL 生成失败 |
 | 40004 | 400 | 图谱为空（GraphEmptyError） |
+| 40005 | 400 | 实验数据缺失（ExperimentDataError） |
+| 40006 | 400 | 变更被驳回（ChangeRejectedError） |
 | 40101 | 401 | 未登录 / token（令牌，登录凭证）失效 |
 | 40301 | 403 | 无权限（RBAC 拒绝） |
 | 42901 | 429 | 限流（请求过多） |
@@ -55,7 +62,7 @@
 
 错误体示例：
 ```json
-{ "code": 40002, "msg": "defect_cnn 权重未训练，请先运行 train", "data": null, "confidence": null }
+{ "code": 40002, "msg": "defect_cnn 权重未训练，请先运行 train", "data": null, "decision_metrics": null }
 ```
 
 ---
@@ -66,6 +73,7 @@
 - 流程：用户登录 → 后端签发 access token（2h 过期）+ refresh token（7d）→ 后续请求带 `Authorization: Bearer <token>` 头。
 - 中间件：`api/main.py` 全局校验，除 `/health`、`/auth/login` 外全部要求鉴权。
 - 权限：从 JWT 解析 `role`（engineer/manager/admin），RBAC（基于角色的访问控制）控制数据可见范围（如工程师只能看自己产线）。
+- **工艺变更审批**要求 `role ∈ {manager, admin}`（工程师只能提交提案，不能确认变更）。
 
 登录示例：
 ```http
@@ -81,12 +89,12 @@ POST /auth/login
 ### 5.1 健康检查
 ```
 GET /health
-→ { "code":0, "msg":"ok", "data": {"status":"up","version":"0.1.0"}, "confidence":null }
+→ { "code":0, "msg":"ok", "data": {"status":"up","version":"0.1.0"}, "decision_metrics":null }
 ```
 
-### 5.2 缺陷识别
+### 5.2 晶圆缺陷诊断（含根因）
 ```
-POST /defect/predict
+POST /defect/diagnose
 Content-Type: multipart/form-data
 字段: file=晶圆图文件(png/npy)
 
@@ -95,80 +103,123 @@ Content-Type: multipart/form-data
   "data": {
     "defect_pattern": "Edge-Ring",
     "probabilities": {"Center":0.01,"Edge-Ring":0.87,...},
-    "wafer_heatmap": "data:image/png;base64,..."
+    "wafer_heatmap": "data:image/png;base64,...",
+    "qualification": "fail",
+    "candidate_root_causes": [
+      {"node":"Equipment:Litho-01","reason":"光刻对准偏移","contribution":0.42,"causality_evidence_level":"KNOWLEDGE_SUPPORTED"}
+    ],
+    "suggestion": "建议检查 Litho-01 对准系统并复测"
   },
-  "confidence": 0.87
+  "decision_metrics": {"model_confidence":0.87,"data_completeness":0.9,"risk_level":"medium","auto_execution_eligible":false}
 }
 ```
-依赖：defect_detection Agent（阶段 1）。
+依赖：diagnosis Agent（阶段 1 识别 + 合格判定；阶段 2 起由 yield Agent 提供候选根因假设，标注 `causality_evidence_level`）。`/rootcause/analyze` 独立端点已取消，候选根因假设由良率分析与根因定位 Agent 产出。
 
-### 5.3 良率预测
+### 5.3 良率预测与优化
 ```
 POST /yield/predict
 { "line_no":"LINE3", "temperature":320.5, "pressure":3.2, "rf_power":300, "spin_speed":1500 }
 
 → {
   "code":0, "msg":"success",
-  "data": { "predicted_yield": 91.3, "top_factors":["temperature","pressure"] },
-  "confidence": 0.78
-}
-```
-依赖：yield_prediction Agent（阶段 3）。
-
-### 5.4 根因分析
-```
-POST /rootcause/analyze
-{ "defect_id": 123 }
-
-→ {
-  "code":0, "msg":"success",
   "data": {
-    "ranked_causes": [
-      {"node":"Equipment:Litho-01","reason":"光刻对准偏移","score":0.81},
-      {"node":"Material:PR-07","reason":"光刻胶批次异常","score":0.55}
-    ],
-    "evidence_path": "[Defect:Edge-Ring]<-[CAUSES]-[Equipment:Litho-01]"
+    "predicted_yield": 91.3,
+    "top_factors":["temperature","pressure"],
+    "optimization": {"action":"降温 5°C","expected_gain":1.2}
   },
-  "confidence": 0.81
+  "decision_metrics": {"model_confidence":0.78,"data_completeness":0.9,"risk_level":"low","auto_execution_eligible":false}
 }
 ```
-依赖：root_cause Agent + Neo4j（阶段 2）。
+依赖：yield Agent（阶段 3）。`optimization` 字段可直接作为工艺改善与受控变更 Agent 的输入。
 
-### 5.5 异常监测
+### 5.4 产线实时监控（含根因）
 ```
-GET /anomaly/status?line_no=LINE3
-→ { "code":0, "data": { "status":"normal", "anomalies":[] }, "confidence":null }
+GET /monitor/status?line_no=LINE3
+→ { "code":0, "data": { "status":"critical", "anomalies":[{"param":"temperature","value":412.3}], "candidate_root_causes":[...], "suggestion":"..." }, "decision_metrics": {"model_confidence":0.75,"data_completeness":0.9,"risk_level":"high","auto_execution_eligible":false} }
 
 # 实时流（可选 WebSocket）
-WS /anomaly/stream
-→ 服务端主动推: {"param":"temperature","value":412.3,"severity":"critical","ts":"..."}
+WS /monitor/stream
+→ 服务端主动推: {"param":"temperature","value":412.3,"severity":"critical","candidate_root_cause":"...","ts":"..."}
 ```
-依赖：anomaly_monitoring Agent + Redis（阶段 5）。
+依赖：monitor Agent + Redis（阶段 5）。`/anomaly/status` 已重命名为 `/monitor/status`，候选根因假设由良率分析与根因定位 Agent 产出。
+
+### 5.5 工艺改进落地（Experiment + ChangeEval 合并）  ★ 新增
+```
+# 5.5.1 生成实验方案（DOE）
+POST /improve/design
+{ "source":"yield_agent", "optimization":{"action":"降温 5°C"}, "line_no":"LINE3" }
+→ { "code":0, "data": { "exp_id":"EXP20260814", "doe_matrix":[...], "status":"designed" } }
+
+# 5.5.2 执行/仿真验证
+POST /improve/run
+{ "exp_id":"EXP20260814" }
+→ { "code":0, "data": { "verdict":"validated", "gain":1.4 }, "decision_metrics": {"model_confidence":0.82,"data_completeness":0.9,"risk_level":"low","auto_execution_eligible":false} }
+
+# 5.5.3 生成变更提案（待人工确认）
+POST /improve/propose
+{ "exp_id":"EXP20260814" }
+→ { "code":0, "data": {
+    "proposal_id":"CHG001",
+    "expected_gain":1.4,
+    "risk_path":"[降温]<-[CAUSES]-[材料收缩]",
+    "rollback_plan":"回退至原温度参数",
+    "status":"pending_human"   ← 必须人工确认
+  } }
+
+# 5.5.4 人工检测确认（manager/admin 权限）
+POST /improve/approve
+{ "proposal_id":"CHG001", "decision":"approve", "approver":"manager_alice" }
+→ { "code":0, "data": { "status":"approved", "next":"execute" } }
+
+# 5.5.5 控制机器变更工艺参数（仅 approve 后可用）
+POST /improve/execute
+{ "proposal_id":"CHG001" }
+→ { "code":0, "data": { "status":"executed", "machine":"MES-LINE3", "before_yield":91.3, "after_yield":92.7 } }
+```
+依赖：improve Agent（阶段 6）+ 审批工作流服务。**安全红线**：`/improve/execute` 必须在 `/improve/approve`（由审批工作流服务受理，审批结果发布 `approval_granted`/`approval_rejected` 事件）返回 approved 后才能成功，否则返 40006；写参由独立设备执行服务调 EAP/RMS 完成，Agent 不持设备写权限。
 
 ### 5.6 产线问答
 ```
 POST /qa
-{ "question": "上周 3 号线良率多少？" }
+{ "question": "上次变更后 3 号线良率涨了多少？" }
 
 → {
   "code":0, "msg":"success",
   "data": {
-    "answer": "上周 3 号线平均良率 91.3%，较目标 93% 低 1.7pct。",
-    "sources": ["qa_sessions#...","doc: Litho规范 p3"],
-    "intent": "yield_query"
+    "answer": "CHG001 变更后 3 号线良率由 91.3% 升至 92.7%，提升 1.4pct。",
+    "sources": ["change_log#CHG001","qa_sessions#..."],
+    "intent": "improve_query"
   },
-  "confidence": 0.85
+  "decision_metrics": {"model_confidence":0.85,"data_completeness":0.9,"risk_level":"low","auto_execution_eligible":false}
 }
 ```
-依赖：production_qa Agent + nl2sql + rag（阶段 4）。
+依赖：交互与编排层 `qa` 门面（仅路由+查询，非 Agent）+ nl2sql + rag（阶段 4）。
 
 ### 5.7 统一对话入口（推荐前端主用）
 ```
 POST /chat
 { "message": "这张晶圆图有什么问题？", "session_id":"sess_abc" }
-→ orchestrator 自动识别意图 → 路由到对应 Agent → 返回同 §二 结构
+→ orchestrator 自动识别意图 → 路由到对应业务 Agent 或 `qa` 门面 → 返回同 §二 结构
 ```
-> `/chat` 是前端统一入口，内部按 intent 分发到 5.2~5.6 对应 Agent；也可直接调具体 endpoint 做精细控制。
+> `/chat` 是前端统一入口，内部按 intent 分发到 5.2~5.5 业务 Agent（检测/良率/监控/改善）+ 5.8 流转（trace）+ `qa` 门面（仅路由+查询，非 Agent）；也可直接调具体 endpoint 做精细控制。
+
+### 5.8 生产流转与追溯（trace Agent）  ★ 补齐第五个 Agent 接口
+```
+# 5.8.1 批次冻结/解冻执行（接收质量请求后执行，判断与执行分离）
+POST /trace/hold
+{ "lot_id":"LOT-77", "reason":"defect_density_over_threshold", "object_type":"LOT", "object_id":"LOT-77" }
+→ { "code":0, "data": { "event":"lot_hold_applied", "status":"frozen" } }
+
+POST /trace/release
+{ "lot_id":"LOT-77", "approval_status":"approved", "object_type":"LOT", "object_id":"LOT-77" }
+→ { "code":0, "data": { "event":"lot_released", "status":"released" } }
+
+# 5.8.2 出货追溯报告
+POST /trace/report
+{ "lot_id":"LOT-77", "object_type":"LOT", "object_id":"LOT-77" }
+→ { "code":0, "data": { "trace_report": {"source":"...","steps":[...],"destination":"..."} } }
+```
+依赖：trace Agent（阶段 4 起）。所有请求均携带 `object_type`+`object_id`（通用对象标识，见 Agent设计.md §4.1）；冻结/解冻为**执行**动作，判定与请求由检测 Agent 发布，审批由审批工作流服务发布 `approval_granted` 后执行。
 
 ---
 
@@ -189,4 +240,4 @@ FastAPI 自带 **Swagger UI**（接口调试页面）：启动后访问 `http://
 
 ---
 
-> 至此 5 份设计文档齐全：架构设计.md / 数据库设计.md / RAG设计.md / Agent设计.md / API接口设计.md，加之前的 PRD / 需求分析 / 模块设计，构成完整设计体系。下一步：等你确认设计文档后，按阶段 1 写/核对代码。
+> 以上接口契约已与当前代码骨架对齐。生产部署前仍需将进程内事件总线替换为 Redis Stream/Kafka，将 StateStore/审批台账接入 MySQL，并通过独立设备执行服务对接 EAP/RMS。
